@@ -67,7 +67,7 @@ TABLE_SCHEMAS: Dict[str, Dict[str, Any]] = {
             ("ug_responsavel", "ug_responsavel_nome"),
         ],
         "rule_title": "Arquivo 01 — dfm.tb_provisoes",
-        "rule_summary": "Separar pares de UG em código e nome + Quando UG Beneficiada estiver negativa/ausente/inválida, substituir pelos dados da UG Executora da mesma linha e conciliar as 9 medidas financeiras."
+        "rule_summary": "Separar pares de UG. Substituir a UG Responsável inválida pelo código e nome da UG Executora da mesma linha."
     },
     "tb_saldo_material_mb": {
         "file_code": "02",
@@ -85,7 +85,7 @@ TABLE_SCHEMAS: Dict[str, Dict[str, Any]] = {
             ("ug_beneficiada_acc", "ug_beneficiada_nome"),
         ],
         "rule_title": "Arquivo 02 — dfm.tb_saldo_material_mb",
-        "rule_summary": "Dividir UG em código e nome (preenchendo ug_executora e ug_beneficiada_acc), carregar Ano Lançamento em ano e converter saldos de estoque e permanente para numeric(18,4)."
+        "rule_summary": "Usar a UG Executora da mesma linha no par UG Beneficiada. Preservar saldos vazios como NULL e arredondar os valores para duas casas decimais."
     },
     "tb_custos_atividade": {
         "file_code": "03",
@@ -160,6 +160,57 @@ TABLE_SCHEMAS: Dict[str, Dict[str, Any]] = {
 }
 
 
+# Use the actual DFM pgAdmin import column lists when available.
+# Keep the full internal schema for the preview and local SQLite load.
+PROVISOES_PG_COLUMNS = (
+    "ano_emissao", "ug_executora", "ug_executora_nome",
+    "ug_beneficiada_acc", "ug_beneficiada_nome", "acao_governo", "acao_governo_nome",
+    "provisao_rcb", "destaque_rcb", "rpnp_insc", "provisao_liquidada",
+    "destaque_liquidado", "rpnp_liq", "provisao_a_liquidar", "destaque_a_liquidar",
+    "rpnp_a_liq", "ug_responsavel", "ug_responsavel_nome", "pi", "pi_nome",
+)
+SALDO_MATERIAL_PG_COLUMNS = (
+    "ano", "ug_beneficiada_acc", "ug_beneficiada_nome",
+    "saldo_material_estoque", "saldo_material_permanente",
+)
+CUSTOS_ATIVIDADE_PG_COLUMNS = (
+    "ano_emissao", "ug_emitente", "ug_emitente_nome",
+    "ug_responsavel", "ug_responsavel_nome", "ug_beneficiada_acc", "ug_beneficiada_nome",
+    "acao_governo", "acao_governo_nome", "macroatividades_mb", "atividade_geral",
+    "centro_custos", "natureza_despesa_detalhada", "natureza_despesa_nome", "valor_dh",
+)
+CUSTOS_UGR_PG_COLUMNS = (
+    "ano_emissao", "ug_responsavel", "ug_responsavel_nome",
+    "ug_emitente", "ug_emitente_nome", "ug_beneficiada_acc", "ug_beneficiada_nome",
+    "ne", "detacusto_dh_rs",
+)
+PG_EXPORT_COLUMNS = {
+    "tb_provisoes": PROVISOES_PG_COLUMNS,
+    "tb_saldo_material_mb": SALDO_MATERIAL_PG_COLUMNS,
+    "tb_custos_atividade": CUSTOS_ATIVIDADE_PG_COLUMNS,
+    "tb_custos_ugr_na_liq": CUSTOS_UGR_PG_COLUMNS,
+}
+PG_SOURCE_ALIASES = {
+    "tb_custos_atividade": {"natureza_despesa_nome": "natureza_despesa_detalhada_nome"},
+}
+
+
+def write_pg_csv(table_name, rows):
+    source_columns = TABLE_SCHEMAS[table_name]["columns"]
+    target_columns = PG_EXPORT_COLUMNS.get(table_name, source_columns)
+    aliases = PG_SOURCE_ALIASES.get(table_name, {})
+    positions = [source_columns.index(aliases.get(column, column)) for column in target_columns]
+    csv_buf = io.StringIO(newline="")
+    # CRLF forces csv.writer to quote either kind of embedded line ending.
+    writer = csv.writer(csv_buf, delimiter=";", lineterminator="\r\n")
+    writer.writerow(target_columns)
+    for row in rows:
+        if len(row) != len(source_columns):
+            raise ValueError("A linha tratada não corresponde às colunas da base.")
+        writer.writerow([row[i] for i in positions])
+    return list(target_columns), csv_buf.getvalue()
+
+
 def normalize_col_name(s: str) -> str:
     if not s:
         return ""
@@ -196,7 +247,7 @@ def split_ug_cell(raw_val: str, companion_name: str = "") -> Tuple[str, str, boo
     if comp and not is_sentinel_ug(val) and re.fullmatch(r"\d{5,6}", val):
         return val.zfill(6), comp, False
 
-    m_sent = re.match(r"^['\"]?(-\d+(?:\.\d+)?)['\"]?\s*(?:[-–/|:;]\s*|\s+)(.+)$", val)
+    m_sent = re.match(r"^['\"]?(-\d+(?:[.,]\d+)?)['\"]?\s*(?:[-–/|:;]\s*|\s+)(.+)$", val)
     if m_sent:
         return m_sent.group(1).strip(), m_sent.group(2).strip(), True
 
@@ -207,9 +258,19 @@ def split_ug_cell(raw_val: str, companion_name: str = "") -> Tuple[str, str, boo
         return code, name, True
 
     clean_code = val.strip("'\"")
+    if re.fullmatch(r"\d{5,6}\.0+", clean_code):
+        clean_code = clean_code.split(".")[0]
     if re.fullmatch(r"\d{5,6}", clean_code):
         clean_code = clean_code.zfill(6)
     return clean_code, comp, False
+
+
+def valid_ug_pair(code: str, name: str) -> bool:
+    return bool(re.fullmatch(r"[0-9]{6}", code) and name.strip() and not is_sentinel_ug(code, name))
+
+
+def negative_ug(code: str) -> bool:
+    return bool(re.fullmatch(r"-[0-9]+(?:[.,][0-9]+)?", code.strip().strip("'\"")))
 
 
 def parse_monetary(val: Any, round_2_decimals: bool = False, preserve_null: bool = False) -> Tuple[Optional[Decimal], str]:
@@ -220,27 +281,27 @@ def parse_monetary(val: Any, round_2_decimals: bool = False, preserve_null: bool
     if s == "" or s.upper() == "NULL":
         return (None, "") if preserve_null else (Decimal("0"), "0")
 
-    if "," in s and "." in s:
-        if s.rfind(",") > s.rfind("."):
-            s = s.replace(".", "").replace(",", ".")
-        else:
-            s = s.replace(",", "")
-    elif "," in s:
+    if s.startswith("(") and s.endswith(")"):
+        s = "-" + s[1:-1].strip()
+    if re.fullmatch(r"-?[0-9]{1,3}(?:\.[0-9]{3})+,[0-9]+", s):
+        s = s.replace(".", "").replace(",", ".")
+    elif re.fullmatch(r"-?[0-9]{1,3}(?:,[0-9]{3})+\.[0-9]+", s):
+        s = s.replace(",", "")
+    elif re.fullmatch(r"-?[0-9]+,[0-9]+", s):
         s = s.replace(",", ".")
-
+    if not re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]{1,3})?", s):
+        raise ValueError("valor monetário inválido")
     try:
         d = Decimal(s)
-    except InvalidOperation:
-        return (None, "") if preserve_null else (Decimal("0"), "0")
-
-    if round_2_decimals:
-        d = d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        return d, f"{d:.2f}"
-    else:
-        formatted = f"{d:f}"
-        if "." in formatted:
-            formatted = formatted.rstrip("0").rstrip(".")
-        return d, formatted or "0"
+        if not d.is_finite() or abs(d) >= Decimal("1e14"):
+            raise ValueError("valor excede numeric(18,4)")
+        precision = Decimal("0.01" if round_2_decimals else "0.0001")
+        fitted = d.quantize(precision, rounding=ROUND_HALF_UP)
+        if abs(fitted) >= Decimal("1e14"):
+            raise ValueError("valor arredondado excede numeric(18,4)")
+    except InvalidOperation as exc:
+        raise ValueError("valor monetário inválido") from exc
+    return d, format(fitted, "f")
 
 
 def parse_mes_referencia(
@@ -264,7 +325,7 @@ def parse_mes_referencia(
             ano = int(y_tok)
             mes_num = MESES_MAP.get(m_tok)
 
-    if (ano is None or mes_num is None) and raw_ano_ref and raw_mes_ref:
+    if not ref and raw_ano_ref and raw_mes_ref:
         try:
             ano = int(str(raw_ano_ref).strip())
             mes_num = MESES_MAP.get(str(raw_mes_ref).strip().upper())
@@ -290,13 +351,10 @@ def is_totalization_row(row: List[str]) -> bool:
     non_empty = [str(c).strip() for c in row if str(c).strip() != ""]
     if not non_empty:
         return True
-    first_cells = [str(c).strip().upper() for c in row[:5] if str(c).strip()]
-    for cell in first_cells:
-        if cell in ("TOTAL", "TOTAL GERAL", "SUBTOTAL", "RESULTADO", "TOTALIZAÇÃO", "TOTALIZACAO", "SOMA"):
-            return True
-        if cell.startswith("TOTAL ") or cell.startswith("SUBTOTAL "):
-            return True
-    return False
+    if re.fullmatch(r"[0-9]{4}", str(row[0]).strip()):
+        return False
+    labels = {"total", "total_geral", "subtotal", "resultado", "totalizacao", "soma"}
+    return any(normalize_col_name(c) in labels for c in row[:5] if str(c).strip())
 
 
 def read_raw_rows_from_bytes(file_bytes: bytes, filename: str) -> List[List[str]]:
@@ -329,133 +387,171 @@ def read_raw_rows_from_bytes(file_bytes: bytes, filename: str) -> List[List[str]
     return [row for row in reader]
 
 
+class SpreadsheetRecognitionError(ValueError):
+    """The file has no single supported, structurally valid layout."""
+
+
+HEADER_ALIASES = {
+    'ano_de_emissao': 'ano_emissao',
+    'dh_ano_emissao': 'ano_emissao',
+    'dh_ug_emitente': 'ug_emitente',
+    'provisao_a_liquidar_cred_disp_emp_a_liq': 'provisao_a_liquidar',
+    'destaque_a_liquidar_cred_disp_emp_a_liq': 'destaque_a_liquidar',
+    'unidade_executora': 'ug_executora',
+    'unidade_emitente': 'ug_emitente',
+    'unidade_responsavel': 'ug_responsavel',
+    'unidade_beneficiada': 'ug_beneficiada',
+    'unidade_gestora_executora': 'ug_executora',
+    'unidade_gestora_emitente': 'ug_emitente',
+    'unidade_gestora_responsavel': 'ug_responsavel',
+    'unidade_gestora_beneficiada': 'ug_beneficiada',
+    'provisao_recebida': 'provisao_rcb',
+    'destaque_recebido': 'destaque_rcb',
+    'rpnp_inscrito': 'rpnp_insc',
+    'rpnp_liquidado': 'rpnp_liq',
+    'rpnp_a_liquidar': 'rpnp_a_liq',
+    'descricao_da_acao_de_governo': 'acao_governo_nome',
+    'acao_de_governo': 'acao_governo',
+    'codigo_do_pi': 'pi',
+    'codigo_plano_interno': 'pi',
+    'plano_interno_codigo': 'pi',
+    'nome_plano_interno': 'pi_nome',
+    'nome_do_pi': 'pi_nome',
+    'plano_interno_nome': 'pi_nome',
+    'detacusto_dh_r': 'detacusto_dh_rs',
+    'centro_de_custos': 'centro_custos',
+    'centro_de_custo': 'centro_custos',
+    'mes_de_referencia': 'mes_referencia',
+    'referencia_mensal': 'mes_referencia',
+    'referencia_mmm_aaaa': 'mes_referencia',
+    'ano_de_referencia': 'ano_referencia',
+}
+
+
+def canonical_dfm_header(value: str) -> str:
+    key = normalize_col_name(value)
+    if re.fullmatch(r'atividades?_gera(?:l|is)_20\d{2}', key):
+        return 'atividades_geral'
+    if re.match(r'^(provisao|destaque|rpnp)_', key):
+        key = re.sub(r'_(?:r|rs)$', '', key)
+    return HEADER_ALIASES.get(key, key)
+
+
+def _candidate_headers(raw_rows):
+    for idx, row in enumerate(raw_rows[:25]):
+        headers = list(row)
+        normalized = {canonical_dfm_header(h) for h in headers} - {''}
+        if len(normalized) < 3:
+            continue
+        # In the Provisões export the upper label names a personalization
+        # group, not the actual field. The lower heading distinguishes the
+        # PI variant from the historical variant that has only Ação Governo.
+        if set(TABLE_SCHEMAS['tb_provisoes']['numeric_cols']) <= normalized and idx + 1 < len(raw_rows):
+            lower = list(raw_rows[idx + 1])
+            pi_groups = [
+                i for i, h in enumerate(headers)
+                if canonical_dfm_header(h) == 'provisionado_teste_painel_scm'
+                and i < len(lower) and canonical_dfm_header(lower[i]) == 'pi'
+            ]
+            if len(pi_groups) == 1 and all(
+                i < len(lower) and normalize_col_name(lower[i]) == 'movim_liquido_r_item_informacao'
+                for i, h in enumerate(headers)
+                if canonical_dfm_header(h) in TABLE_SCHEMAS['tb_provisoes']['numeric_cols']
+            ):
+                headers[pi_groups[0]] = 'PI'
+                yield idx, idx + 2, headers
+                continue
+        # Patrimônio traz grupos na primeira linha e seus rótulos na segunda.
+        if ('saldo_contabil_do_material_da_mb' in normalized and idx + 1 < len(raw_rows)
+                and {'material_em_estoque', 'material_permanente'} <= normalized):
+            lower = list(raw_rows[idx + 1])
+            lower_keys = {canonical_dfm_header(h) for h in lower}
+            if 'ug_executora' in lower_keys and 'saldo_r_conta_contabil' in lower_keys:
+                headers = [h if canonical_dfm_header(h) != 'saldo_contabil_do_material_da_mb' else ''
+                           for h in headers]
+                headers = [(h or (lower[i] if i < len(lower) else '')) for i,h in enumerate(headers)]
+                yield idx, idx + 2, headers
+                continue
+        yield idx, idx + 1, headers
+
+
+def _structural_candidates(keys):
+    ug = bool(keys & {'ug', 'ug_executora', 'ug_exec', 'ug_beneficiada', 'ug_beneficiada_acc',
+                      'ug_emitente', 'ug_emit', 'ug_responsavel', 'ugr'})
+    money = bool(keys & {'valor_dh', 'detacusto_dh_rs', 'valor'})
+    activity = bool(keys & {'atividade_geral', 'atividades_geral', 'atividade'})
+    context = bool(keys & {'macroatividades_mb', 'macroatividade', 'centro_custos',
+                           'centro_custo', 'centro_custos_codigo'})
+    month = bool(keys & {'mes_referencia', 'mes_lancamento', 'competencia', 'referencia', 'mmm_aaaa',
+                         'mes_referencia_acc', 'ano_referencia_acc', 'ano_referencia'})
+    ne = bool(keys & {'ne', 'nota_empenho', 'nota_de_empenho'})
+    siorg = bool(keys & {'siorg_acc', 'siorg_emitente', 'siorg_beneficiada'})
+    prov = keys.intersection(TABLE_SCHEMAS['tb_provisoes']['numeric_cols'])
+    estoque = bool(keys & {'saldo_material_estoque', 'material_em_estoque', 'estoque'})
+    permanente = bool(keys & {'saldo_material_permanente', 'material_permanente', 'permanente'})
+    out = {}
+    if not ug:
+        return out
+    if siorg and ('documento_habil' in keys or 'centro_custos_codigo' in keys):
+        return {'tb_siorg_custos_dh': 'Colunas de SIORG e documento hábil/centro de custos.'}
+    if len(prov) == len(TABLE_SCHEMAS['tb_provisoes']['numeric_cols']):
+        out['tb_provisoes'] = 'Nove medidas de provisão, destaque e restos a pagar identificadas.'
+    if estoque and permanente:
+        out['tb_saldo_material_mb'] = 'Colunas de estoque e material permanente identificadas.'
+    if ne and money:
+        out['tb_custos_ugr_na_liq'] = 'Nota de Empenho e valor de custo identificados.'
+    if activity and context and money:
+        out['tb_custos_atividade_mes' if month else 'tb_custos_atividade'] = (
+            'Atividade, valor de custo e cabeçalho de referência mensal identificados.' if month else
+            'Atividade e valor de custo; sem cabeçalho de referência mensal.')
+    return out
+
+
 def analyze_spreadsheet_structure(raw_rows: List[List[str]], filename: str = "") -> Dict[str, Any]:
-    header_idx = 0
-    metadata_lines = []
-    for idx, r in enumerate(raw_rows[:20]):
-        non_empty = [c.strip() for c in r if c.strip()]
-        norm_r = " ".join(normalize_col_name(c) for c in non_empty)
-        if len(non_empty) >= 3 and any(
-            kw in norm_r
-            for kw in (
-                "ug_", "ug", "ano", "provisao", "destaque", "material", "estoque",
-                "permanente", "macroatividade", "atividade", "centro_custo",
-                "ne", "nota_de_empenho"
-            )
-        ):
-            header_idx = idx
+    """Use Samuel's Colab model with a contract check; do not trust the filename."""
+    from backend.modelo_cabecalhos import MODELO_ORIGINAL, MODELO_PORTAL, avaliar
+    observed = []
+    for idx, start, headers in _candidate_headers(raw_rows):
+        keys = {canonical_dfm_header(h) for h in headers} - {''}
+        structural = _structural_candidates(keys)
+        if not structural:
+            continue
+        model = avaliar(headers, MODELO_ORIGINAL)
+        if not model['formato_sugerido']:
+            model = avaliar([canonical_dfm_header(h) for h in headers], MODELO_PORTAL)
+        # Never classify a headed SIORG sheet into a differently named cost table.
+        observed.append((idx, start, headers, structural, model))
+    if not observed:
+        raise SpreadsheetRecognitionError(
+            'Não consegui identificar a planilha. Use o cabeçalho original de uma das bases 01 a 05.')
+    all_matches = set().union(*(s.keys() for _, _, _, s, _ in observed))
+    if len(all_matches) != 1:
+        raise SpreadsheetRecognitionError(
+            'Encontrei sinais de mais de um layout. Envie uma planilha de uma base por vez.')
+    table = next(iter(all_matches))
+    if table not in TABLE_SCHEMAS:
+        raise SpreadsheetRecognitionError('Reconheci termos de SIORG, mas o cabeçalho não corresponde ao relatório 06 nem aos dois layouts de tabela previstos. Confira a estrutura do arquivo.')
+    idx, start, headers, structural, model = min(observed, key=lambda it: it[0])
+    suggested = model['formato_sugerido']
+    if suggested and suggested != table:
+        raise SpreadsheetRecognitionError(
+            'O modelo e o cabeçalho indicam formatos diferentes. Confira a estrutura do arquivo original.')
+    inferred_year = None
+    labels = [canonical_dfm_header(x) for x in headers]
+    for row in raw_rows[start:start + 10]:
+        for i, label in enumerate(labels):
+            if label in {'ano_emissao', 'ano', 'ano_lancamento'} and i < len(row) and re.fullmatch(r'20\d{2}', row[i].strip()):
+                inferred_year = row[i].strip()
+                break
+        if inferred_year:
             break
-        elif non_empty:
-            metadata_lines.append(" | ".join(non_empty))
-
-    raw_headers = [c.strip() for c in raw_rows[header_idx]]
-    norm_headers = [normalize_col_name(c) for c in raw_headers]
-    norm_set = set(h for h in norm_headers if h)
-    joined_headers = " ".join(norm_headers)
-
-    sample_data_rows = [
-        r for r in raw_rows[header_idx + 1 : header_idx + 40]
-        if any(c.strip() for c in r) and not is_totalization_row(r)
-    ]
-
-    scores: Dict[str, int] = {k: 0 for k in TABLE_SCHEMAS}
-    reasons: Dict[str, List[str]] = {k: [] for k in TABLE_SCHEMAS}
-
-    # 01: tb_provisoes
-    prov_signals = {
-        "provisao_rcb", "provisao_recebida", "destaque_rcb", "destaque_recebido",
-        "rpnp_insc", "provisao_liquidada", "provisao_a_liquidar", "rpnp_liq", "rpnp_a_liq"
-    }
-    matched_prov = norm_set.intersection(prov_signals)
-    if matched_prov or "provisao" in joined_headers:
-        scores["tb_provisoes"] += 60 + len(matched_prov) * 10
-        reasons["tb_provisoes"].append(
-            f"Colunas de execução orçamentária identificadas ({', '.join(sorted(list(matched_prov))[:5]) or 'provisao/destaque/rpnp'})"
-        )
-
-    # 02: tb_saldo_material_mb
-    mat_signals = {
-        "saldo_material_estoque", "material_em_estoque", "saldo_material_permanente", "material_permanente"
-    }
-    matched_mat = norm_set.intersection(mat_signals)
-    if matched_mat or ("estoque" in joined_headers and "permanente" in joined_headers):
-        scores["tb_saldo_material_mb"] += 80 + len(matched_mat) * 15
-        reasons["tb_saldo_material_mb"].append(
-            "Colunas patrimoniais de Material em Estoque e Material Permanente identificadas"
-        )
-
-    # 04: tb_custos_ugr_na_liq
-    if "ne" in norm_set or "nota_de_empenho" in joined_headers or "nota_empenho" in joined_headers:
-        scores["tb_custos_ugr_na_liq"] += 85
-        reasons["tb_custos_ugr_na_liq"].append("Coluna de Nota de Empenho (NE) identificada no cabeçalho")
-
-    ne_pattern_hits = 0
-    mmm_aaaa_hits = 0
-    for r in sample_data_rows[:15]:
-        for cell in r:
-            cs = cell.strip().upper()
-            if re.fullmatch(r"\d{11}\d{4}NE\d{6}", cs):
-                ne_pattern_hits += 1
-            elif re.fullmatch(r"(JAN|FEV|MAR|ABR|MAI|JUN|JUL|AGO|SET|OUT|NOV|DEZ)[/\-_]\d{4}", cs):
-                mmm_aaaa_hits += 1
-
-    if ne_pattern_hits > 0:
-        scores["tb_custos_ugr_na_liq"] += 45
-        reasons["tb_custos_ugr_na_liq"].append("Detectados códigos de Nota de Empenho (padrão *NE*) nas linhas de dados")
-
-    # 03: tb_custos_atividade vs 05: tb_custos_atividade_mes
-    has_macro = any(k in joined_headers for k in ("macroatividade", "atividade_geral", "atividades_geral", "centro_custo"))
-    has_mes_col = any(
-        k in joined_headers
-        for k in ("mes_referencia", "ano_referencia", "mes_lancamento", "mmm_aaaa", "competencia", "referencia_mensal")
-    )
-
-    if has_macro:
-        if has_mes_col or mmm_aaaa_hits > 0:
-            scores["tb_custos_atividade_mes"] += 90
-            reasons["tb_custos_atividade_mes"].append(
-                "Colunas de Macroatividade/Atividade combinadas com Referência Mensal (MMM/AAAA)"
-            )
-        else:
-            scores["tb_custos_atividade"] += 85
-            reasons["tb_custos_atividade"].append(
-                "Colunas de Macroatividade, Atividade Geral, Centro de Custos e NDD (Arquivo 03)"
-            )
-
-    # Dica complementar pelo prefixo do nome do arquivo (01..05)
-    fn_lower = (filename or "").lower()
-    if fn_lower.startswith("01") or "provis" in fn_lower:
-        scores["tb_provisoes"] += 15
-    elif fn_lower.startswith("02") or "material" in fn_lower or "saldo" in fn_lower:
-        scores["tb_saldo_material_mb"] += 15
-    elif fn_lower.startswith("03"):
-        scores["tb_custos_atividade"] += 15
-    elif fn_lower.startswith("04") or "ugr" in fn_lower or "liq" in fn_lower:
-        scores["tb_custos_ugr_na_liq"] += 15
-    elif fn_lower.startswith("05") or "mes" in fn_lower or "mensal" in fn_lower:
-        scores["tb_custos_atividade_mes"] += 15
-
-    best_table = max(scores.items(), key=lambda x: x[1])[0]
-    best_score = scores[best_table]
-
-    inferred_year = "2026"
-    for r in sample_data_rows[:10]:
-        for i, nh in enumerate(norm_headers):
-            if nh in ("ano_emissao", "ano", "ano_lancamento") and i < len(r):
-                v = r[i].strip()
-                if re.fullmatch(r"20\d{2}", v):
-                    inferred_year = v
-                    break
-
     return {
-        "detected_table": best_table,
-        "file_code": TABLE_SCHEMAS[best_table]["file_code"],
-        "confidence_score": min(100, max(88, best_score)),
-        "header_row_index": header_idx + 1,
-        "metadata_skipped": metadata_lines,
-        "raw_headers": raw_headers,
-        "reasons": reasons[best_table],
-        "inferred_ano_emissao": inferred_year,
+        'detected_table': table, 'file_code': TABLE_SCHEMAS[table]['file_code'],
+        'detection_method': 'modelo_cabecalhos' if suggested else 'estrutura_validada',
+        'header_row_index': idx + 1, 'first_data_index': start,
+        'raw_headers': headers, 'reasons': [structural[table]],
+        'model_similarity': model['similaridade'], 'model_margin': model['margem'],
+        'inferred_ano_emissao': inferred_year,
     }
 
 
@@ -471,16 +567,23 @@ def process_table_secao10(
         raise ValueError("O arquivo enviado está vazio.")
 
     structural_analysis = analyze_spreadsheet_structure(raw_rows, filename)
-    header_idx = structural_analysis["header_row_index"] - 1
+    data_start = structural_analysis["first_data_index"]
     raw_headers = structural_analysis["raw_headers"]
-    norm_headers = [normalize_col_name(c) for c in raw_headers]
+    norm_headers = [canonical_dfm_header(c) for c in raw_headers]
 
-    table_name = (
-        target_table
-        if (target_table and target_table != "AUTO" and target_table in TABLE_SCHEMAS)
-        else structural_analysis["detected_table"]
-    )
-    auto_ano = default_ano_emissao or structural_analysis["inferred_ano_emissao"] or "2026"
+    table_name = structural_analysis["detected_table"]
+    if table_name == "tb_provisoes" and data_start < len(raw_rows):
+        lower = [canonical_dfm_header(cell) for cell in raw_rows[data_start]]
+        measure_labels = {"movim_liquido_r_item_informacao"}
+        if sum(label in measure_labels for label in lower) == len(TABLE_SCHEMAS[table_name]["numeric_cols"]):
+            for i, label in enumerate(lower[:len(norm_headers)]):
+                if label in {"acao_governo", "acao_governo_nome", "pi", "pi_nome", "plano_interno"} and (
+                    norm_headers[i] in {"", "provisionado_teste_painel_scm"}
+                ):
+                    norm_headers[i] = label
+            data_start += 1
+    if target_table and target_table != "AUTO" and target_table != table_name:
+        raise SpreadsheetRecognitionError("O arquivo não corresponde à base indicada.")
 
     schema_info = TABLE_SCHEMAS[table_name]
     out_columns = schema_info["columns"]
@@ -488,6 +591,7 @@ def process_table_secao10(
 
     total_data_rows_read = 0
     totalization_rows_removed = 0
+    empty_provisoes_rows_removed = 0
     ug_splits_count = 0
     sentinel_replacements_count = 0
     remaining_ug_sentinels = 0
@@ -510,6 +614,19 @@ def process_table_secao10(
                 return row[col_idx_map[nal]].strip()
         return default
 
+    def named_pair(row, code_aliases, name_aliases):
+        code = get_cell(row, *code_aliases)
+        name = get_cell(row, *name_aliases)
+        if code and not name:
+            for alias in code_aliases:
+                index = col_idx_map.get(normalize_col_name(alias))
+                if index is not None:
+                    pos = index + 1
+                    if pos < len(row) and pos < len(norm_headers) and not norm_headers[pos]:
+                        name = row[pos].strip()
+                    break
+        return code, name
+
     def extract_ug_pair(row: List[str], code_aliases: Tuple[str, ...], name_aliases: Tuple[str, ...]) -> Tuple[str, str]:
         nonlocal ug_splits_count
         raw_code = get_cell(row, *code_aliases)
@@ -527,7 +644,16 @@ def process_table_secao10(
             ug_splits_count += 1
         return code, name
 
-    for r_idx, row in enumerate(raw_rows[header_idx + 1:], start=header_idx + 2):
+    if table_name == "tb_provisoes" and not {"pi", "plano_interno"} & col_idx_map.keys():
+        structural_analysis["reasons"].append("O arquivo de origem não contém PI; PI e PI Nome ficam vazios.")
+    def checked_money(raw, column, line, *, round_2_decimals=False, preserve_null=False):
+        try:
+            return parse_monetary(raw, round_2_decimals, preserve_null)
+        except ValueError as exc:
+            validation_errors.append(f"Linha {line}, {column}: {exc}.")
+            return None, ""
+
+    for r_idx, row in enumerate(raw_rows[data_start:], start=data_start + 1):
         if not any(c.strip() for c in row):
             continue
         total_data_rows_read += 1
@@ -540,7 +666,7 @@ def process_table_secao10(
         # ARQUIVO 01: dfm.tb_provisoes
         # =====================================================================
         if table_name == "tb_provisoes":
-            ano_emissao = get_cell(row, "ano_emissao", "ano_lancamento", "ano", default=auto_ano)
+            ano_emissao = get_cell(row, "ano_emissao", "ano_lancamento", "ano", default=default_ano_emissao or "")
             ug_exec, ug_exec_nome = extract_ug_pair(
                 row, ("ug_executora", "ug_exec"), ("ug_executora_nome", "nome_ug_executora")
             )
@@ -554,36 +680,29 @@ def process_table_secao10(
                 row, ("ug_responsavel", "ugr", "ug_resp"), ("ug_responsavel_nome", "nome_ug_responsavel")
             )
 
-            if is_sentinel_ug(ug_ben, ug_ben_nome) and not is_sentinel_ug(ug_exec, ug_exec_nome):
-                old_ben = f"{ug_ben} ({ug_ben_nome})"
+            # A source with no separate Beneficiada column uses the Executora
+            # in the required destination pair (legacy 01 layout). Never
+            # overwrite a Beneficiada provided in the source.
+            has_separate_beneficiada = any(h in col_idx_map for h in ("ug_beneficiada_acc", "ug_beneficiada", "ug_ben"))
+            if not has_separate_beneficiada and valid_ug_pair(ug_exec, ug_exec_nome):
                 ug_ben, ug_ben_nome = ug_exec, ug_exec_nome
+            if (not re.fullmatch(r"[0-9]{6}", ug_resp) or is_sentinel_ug(ug_resp)) and valid_ug_pair(ug_exec, ug_exec_nome):
+                old_resp = f"{ug_resp} ({ug_resp_nome})"
+                ug_resp, ug_resp_nome = ug_exec, ug_exec_nome
                 sentinel_replacements_count += 1
                 if len(sample_transformations) < 15:
                     sample_transformations.append({
                         "linha": r_idx,
-                        "regra": "tb_provisoes: UG Beneficiada <- UG Executora",
-                        "antes": old_ben,
-                        "depois": f"{ug_ben} ({ug_ben_nome})"
+                        "regra": "tb_provisoes: UG Responsável <- UG Executora",
+                        "antes": old_resp,
+                        "depois": f"{ug_resp} ({ug_resp_nome})"
                     })
 
-            if is_sentinel_ug(ug_exec, ug_exec_nome) and not is_sentinel_ug(ug_ben, ug_ben_nome):
-                ug_exec, ug_exec_nome = ug_ben, ug_ben_nome
-
-            if is_sentinel_ug(ug_emit, ug_emit_nome):
-                ug_emit, ug_emit_nome = ug_exec, ug_exec_nome
-
-            if is_sentinel_ug(ug_resp, ug_resp_nome):
-                ug_resp, ug_resp_nome = ug_ben, ug_ben_nome
-
-            if is_sentinel_ug(ug_ben, ug_ben_nome):
+            if not valid_ug_pair(ug_resp, ug_resp_nome):
                 remaining_ug_sentinels += 1
 
-            acao_gov, acao_gov_nome, _ = split_ug_cell(
-                get_cell(row, "acao_governo", "acao"),
-                get_cell(row, "acao_governo_nome", "nome_acao_governo")
-            )
-            pi_code = get_cell(row, "pi", "plano_interno")
-            pi_nome = get_cell(row, "pi_nome", "nome_plano_interno")
+            acao_gov, acao_gov_nome = named_pair(row, ("acao_governo", "acao"), ("acao_governo_nome", "nome_acao_governo"))
+            pi_code, pi_nome = named_pair(row, ("pi", "plano_interno"), ("pi_nome", "nome_plano_interno"))
             if not pi_nome and " - " in pi_code:
                 parts = pi_code.split(" - ", 1)
                 pi_code, pi_nome = parts[0].strip(), parts[1].strip()
@@ -591,10 +710,10 @@ def process_table_secao10(
             num_strs = {}
             for nc in numeric_cols:
                 raw_v = get_cell(row, nc)
-                d_raw, s_fmt = parse_monetary(raw_v, round_2_decimals=False, preserve_null=False)
+                d_raw, s_fmt = checked_money(raw_v, nc, r_idx)
                 if d_raw is not None:
                     raw_financial_sums[nc] += d_raw
-                    treated_financial_sums[nc] += d_raw
+                    treated_financial_sums[nc] += Decimal(s_fmt)
                 num_strs[nc] = s_fmt
 
             treated_rows.append([
@@ -614,41 +733,33 @@ def process_table_secao10(
         # ARQUIVO 02: dfm.tb_saldo_material_mb
         # =====================================================================
         elif table_name == "tb_saldo_material_mb":
-            ano = get_cell(row, "ano", "ano_lancamento", "ano_emissao", default=auto_ano).strip()
-            ug_exec, ug_exec_nome = extract_ug_pair(
-                row,
-                ("ug_executora", "ug_beneficiada_acc", "ug_beneficiada", "ug"),
-                ("ug_executora_nome", "ug_beneficiada_nome", "nome_ug")
-            )
-            ug_ben, ug_ben_nome = extract_ug_pair(
-                row,
-                ("ug_beneficiada_acc", "ug_executora", "ug_beneficiada", "ug"),
-                ("ug_beneficiada_nome", "ug_executora_nome", "nome_ug")
-            )
-            if is_sentinel_ug(ug_ben, ug_ben_nome) and not is_sentinel_ug(ug_exec, ug_exec_nome):
-                ug_ben, ug_ben_nome = ug_exec, ug_exec_nome
-            if is_sentinel_ug(ug_exec, ug_exec_nome) and not is_sentinel_ug(ug_ben, ug_ben_nome):
-                ug_exec, ug_exec_nome = ug_ben, ug_ben_nome
+            ano = get_cell(row, "ano", "ano_lancamento", "ano_emissao").strip()
+            if any(h in col_idx_map for h in ("ug_executora", "ug_exec")):
+                ug_exec, ug_exec_nome = extract_ug_pair(
+                    row, ("ug_executora", "ug_exec"), ("ug_executora_nome", "nome_ug_executora", "nome_ug")
+                )
+            else:
+                # Already-normalized base 02 uses Beneficiada in the output schema.
+                ug_exec, ug_exec_nome = extract_ug_pair(
+                    row, ("ug_beneficiada_acc", "ug_beneficiada", "ug"), ("ug_beneficiada_nome", "nome_ug")
+                )
+            ug_ben, ug_ben_nome = ug_exec, ug_exec_nome
 
-            if is_sentinel_ug(ug_ben, ug_ben_nome):
+            if not valid_ug_pair(ug_ben, ug_ben_nome):
                 remaining_ug_sentinels += 1
+                validation_errors.append(f"Linha {r_idx}: código ou nome da UG Executora não está válido.")
 
             raw_est = get_cell(row, "saldo_material_estoque", "material_em_estoque", "estoque")
             raw_perm = get_cell(row, "saldo_material_permanente", "material_permanente", "permanente")
 
-            d_est_raw, _ = parse_monetary(raw_est, round_2_decimals=False, preserve_null=True)
-            d_perm_raw, _ = parse_monetary(raw_perm, round_2_decimals=False, preserve_null=True)
-            if d_est_raw is not None:
-                raw_financial_sums["saldo_material_estoque"] += d_est_raw
-            if d_perm_raw is not None:
-                raw_financial_sums["saldo_material_permanente"] += d_perm_raw
-
-            d_est_2, s_est = parse_monetary(raw_est, round_2_decimals=True, preserve_null=True)
-            d_perm_2, s_perm = parse_monetary(raw_perm, round_2_decimals=True, preserve_null=True)
-            if d_est_2 is not None:
-                treated_financial_sums["saldo_material_estoque"] += d_est_2
-            if d_perm_2 is not None:
-                treated_financial_sums["saldo_material_permanente"] += d_perm_2
+            values = []
+            for col, raw in zip(numeric_cols, (raw_est, raw_perm)):
+                amount, formatted = checked_money(raw, col, r_idx, round_2_decimals=True, preserve_null=True)
+                if amount is not None:
+                    raw_financial_sums[col] += amount
+                    treated_financial_sums[col] += Decimal(formatted)
+                values.append(formatted)
+            s_est, s_perm = values
 
             treated_rows.append([
                 ano,
@@ -661,7 +772,7 @@ def process_table_secao10(
         # ARQUIVO 03: dfm.tb_custos_atividade
         # =====================================================================
         elif table_name == "tb_custos_atividade":
-            ano_emissao = get_cell(row, "ano_emissao", "ano_lancamento", "ano", default=auto_ano)
+            ano_emissao = get_cell(row, "ano_emissao", "ano_lancamento", "ano", default=default_ano_emissao or "")
             ug_emit, ug_emit_nome = extract_ug_pair(
                 row, ("ug_emitente", "ug_emit"), ("ug_emitente_nome", "nome_ug_emitente")
             )
@@ -672,7 +783,7 @@ def process_table_secao10(
                 row, ("ug_beneficiada_acc", "ug_beneficiada"), ("ug_beneficiada_nome", "nome_ug_beneficiada")
             )
 
-            if is_sentinel_ug(ug_resp, ug_resp_nome):
+            if negative_ug(ug_resp) and valid_ug_pair(ug_emit, ug_emit_nome):
                 old_resp = f"{ug_resp} ({ug_resp_nome})"
                 ug_resp, ug_resp_nome = ug_emit, ug_emit_nome
                 sentinel_replacements_count += 1
@@ -687,19 +798,17 @@ def process_table_secao10(
             if is_sentinel_ug(ug_resp, ug_resp_nome) or is_sentinel_ug(ug_emit, ug_emit_nome) or is_sentinel_ug(ug_ben, ug_ben_nome):
                 remaining_ug_sentinels += 1
 
-            acao_gov = get_cell(row, "acao_governo", "acao")
-            acao_gov_nome = get_cell(row, "acao_governo_nome", "nome_acao_governo")
+            acao_gov, acao_gov_nome = named_pair(row, ("acao_governo", "acao"), ("acao_governo_nome", "nome_acao_governo"))
             macro_mb = get_cell(row, "macroatividades_mb", "macroatividade")
             macro_simple = get_cell(row, "macroatividade", "macroatividades_mb") or macro_mb
             ativ = get_cell(row, "atividade_geral", "atividades_geral", "atividade")
             cc = get_cell(row, "centro_custos", "centro_custo", "centro_custos_codigo")
-            ndd = get_cell(row, "natureza_despesa_detalhada", "ndd")
-            ndd_nome = get_cell(row, "natureza_despesa_detalhada_nome", "nome_ndd")
+            ndd, ndd_nome = named_pair(row, ("natureza_despesa_detalhada", "ndd"), ("natureza_despesa_detalhada_nome", "natureza_despesa_nome", "nome_ndd"))
 
             raw_val = get_cell(row, "valor_dh", "detacusto_dh_rs", "valor")
-            d_val, s_val = parse_monetary(raw_val, round_2_decimals=False, preserve_null=False)
+            d_val, s_val = checked_money(raw_val, numeric_cols[0], r_idx)
             raw_financial_sums["valor_dh"] += d_val or Decimal("0")
-            treated_financial_sums["valor_dh"] += d_val or Decimal("0")
+            treated_financial_sums["valor_dh"] += Decimal(s_val or "0")
 
             treated_rows.append([
                 ano_emissao,
@@ -717,7 +826,7 @@ def process_table_secao10(
         # ARQUIVO 04: dfm.tb_custos_ugr_na_liq
         # =====================================================================
         elif table_name == "tb_custos_ugr_na_liq":
-            ano_emissao = get_cell(row, "ano_emissao", "ano_lancamento", "ano", default=auto_ano)
+            ano_emissao = get_cell(row, "ano_emissao", "ano_lancamento", "ano", default=default_ano_emissao or "")
             ug_resp, ug_resp_nome = extract_ug_pair(
                 row, ("ug_responsavel", "ugr", "ug_resp"), ("ug_responsavel_nome", "nome_ug_responsavel")
             )
@@ -728,7 +837,7 @@ def process_table_secao10(
                 row, ("ug_beneficiada_acc", "ug_beneficiada"), ("ug_beneficiada_nome", "nome_ug_beneficiada")
             )
 
-            if is_sentinel_ug(ug_resp, ug_resp_nome):
+            if negative_ug(ug_resp) and valid_ug_pair(ug_emit, ug_emit_nome):
                 old_resp = f"{ug_resp} ({ug_resp_nome})"
                 ug_resp, ug_resp_nome = ug_emit, ug_emit_nome
                 sentinel_replacements_count += 1
@@ -745,9 +854,9 @@ def process_table_secao10(
 
             ne = get_cell(row, "ne", "nota_empenho", "nota_de_empenho")
             raw_val = get_cell(row, "detacusto_dh_rs", "valor_dh", "valor")
-            d_val, s_val = parse_monetary(raw_val, round_2_decimals=False, preserve_null=False)
+            d_val, s_val = checked_money(raw_val, numeric_cols[0], r_idx)
             raw_financial_sums["detacusto_dh_rs"] += d_val or Decimal("0")
-            treated_financial_sums["detacusto_dh_rs"] += d_val or Decimal("0")
+            treated_financial_sums["detacusto_dh_rs"] += Decimal(s_val or "0")
 
             treated_rows.append([
                 ano_emissao,
@@ -762,20 +871,20 @@ def process_table_secao10(
         # ARQUIVO 05: dfm.tb_custos_atividade_mes
         # =====================================================================
         elif table_name == "tb_custos_atividade_mes":
-            ano_emissao = get_cell(row, "ano_emissao", "ano_lancamento", default=auto_ano)
+            ano_emissao = get_cell(row, "ano_emissao", "ano_lancamento")
             raw_mmm_aaaa = get_cell(row, "mes_referencia", "referencia", "mmm_aaaa", "competencia", "mes_lancamento")
             raw_ano_ref = get_cell(row, "ano_referencia_acc", "ano_referencia")
             raw_mes_ref = get_cell(row, "mes_referencia_acc")
-            ref_info = parse_mes_referencia(raw_mmm_aaaa, raw_ano_ref, raw_mes_ref)
+            if raw_mmm_aaaa:
+                ref_info = parse_mes_referencia(raw_mmm_aaaa)
+            elif raw_ano_ref and raw_mes_ref and "/" not in raw_mes_ref:
+                ref_info = parse_mes_referencia("", raw_ano_ref, raw_mes_ref)
+            else:
+                ref_info = parse_mes_referencia(raw_mes_ref)
             if not ref_info:
-                validation_errors.append(f"Linha {r_idx}: Referência mensal inválida ('{raw_mmm_aaaa}' / '{raw_mes_ref}/{raw_ano_ref}').")
-                ref_info = {
-                    "ano_referencia_acc": raw_ano_ref or auto_ano,
-                    "mes_referencia_acc": raw_mes_ref or "JAN",
-                    "mes_referencia_numero": get_cell(row, "mes_referencia_numero") or "1",
-                    "mes_referencia_ordem": get_cell(row, "mes_referencia_ordem") or f"{auto_ano}01",
-                    "mes_referencia_data": get_cell(row, "mes_referencia_data") or f"{auto_ano}-01-01",
-                }
+                validation_errors.append(f"Linha {r_idx}: referência mensal inválida; confira MÊS/ANO.")
+                ref_info = dict.fromkeys(("ano_referencia_acc", "mes_referencia_acc", "mes_referencia_numero",
+                                         "mes_referencia_ordem", "mes_referencia_data"), "")
 
             ug_resp, ug_resp_nome = extract_ug_pair(
                 row, ("ug_responsavel", "ugr", "ug_resp"), ("ug_responsavel_nome", "nome_ug_responsavel")
@@ -787,8 +896,8 @@ def process_table_secao10(
                 row, ("ug_emitente", "ug_emit"), ("ug_emitente_nome", "nome_ug_emitente")
             )
 
-            if is_sentinel_ug(ug_resp, ug_resp_nome):
-                if not is_sentinel_ug(ug_ben, ug_ben_nome) and ug_ben and ug_ben_nome:
+            if ug_resp and is_sentinel_ug(ug_resp):
+                if valid_ug_pair(ug_ben, ug_ben_nome):
                     old_resp = f"{ug_resp} ({ug_resp_nome})"
                     ug_resp, ug_resp_nome = ug_ben, ug_ben_nome
                     sentinel_replacements_count += 1
@@ -803,18 +912,16 @@ def process_table_secao10(
             if is_sentinel_ug(ug_resp, ug_resp_nome):
                 remaining_ug_sentinels += 1
 
-            acao_gov = get_cell(row, "acao_governo", "acao")
-            acao_gov_nome = get_cell(row, "acao_governo_nome", "nome_acao_governo")
+            acao_gov, acao_gov_nome = named_pair(row, ("acao_governo", "acao"), ("acao_governo_nome", "nome_acao_governo"))
             macro = get_cell(row, "macroatividades_mb", "macroatividade")
             ativ = get_cell(row, "atividades_geral", "atividade_geral", "atividade")
             cc = get_cell(row, "centro_custos", "centro_custo", "centro_custos_codigo")
-            ndd = get_cell(row, "natureza_despesa_detalhada", "ndd")
-            ndd_nome = get_cell(row, "natureza_despesa_detalhada_nome", "nome_ndd")
+            ndd, ndd_nome = named_pair(row, ("natureza_despesa_detalhada", "ndd"), ("natureza_despesa_detalhada_nome", "nome_ndd"))
 
             raw_val = get_cell(row, "detacusto_dh_rs", "valor_dh", "valor")
-            d_val, s_val = parse_monetary(raw_val, round_2_decimals=False, preserve_null=False)
+            d_val, s_val = checked_money(raw_val, numeric_cols[0], r_idx)
             raw_financial_sums["detacusto_dh_rs"] += d_val or Decimal("0")
-            treated_financial_sums["detacusto_dh_rs"] += d_val or Decimal("0")
+            treated_financial_sums["detacusto_dh_rs"] += Decimal(s_val or "0")
 
             treated_rows.append([
                 ano_emissao,
@@ -830,24 +937,36 @@ def process_table_secao10(
                 macro, ativ, cc, ndd, ndd_nome, s_val
             ])
 
-    csv_buf = io.StringIO()
-    writer = csv.writer(csv_buf, delimiter=";", lineterminator="\n")
-    writer.writerow(out_columns)
-    for tr in treated_rows:
-        writer.writerow(tr)
-    csv_content = csv_buf.getvalue()
+    if remaining_ug_sentinels:
+        structural_analysis["reasons"].append(
+            f"{remaining_ug_sentinels} linha(s) com UG ausente ou sentinela restante; confira a origem."
+        )
+    missing_year = sum(not re.fullmatch(r"[0-9]{4}", r[0]) for r in treated_rows)
+    if missing_year:
+        validation_errors.insert(0, f"{missing_year} registro(s) com exercício ausente ou inválido.")
+    if table_name in {"tb_provisoes", "tb_saldo_material_mb"}:
+        key_index = out_columns.index("ug_beneficiada_acc")
+        missing_ug = sum(not r[key_index] for r in treated_rows)
+        if missing_ug:
+            validation_errors.insert(0, f"{missing_ug} registro(s) sem código da UG Beneficiada.")
+    if not treated_rows:
+        validation_errors.append("Nenhum registro de detalhe encontrado.")
+    export_columns, csv_content = write_pg_csv(table_name, treated_rows if not validation_errors else [])
+    if validation_errors:
+        csv_content = None
 
     reconciliation = []
     for nc in numeric_cols:
-        orig_v = float(raw_financial_sums[nc])
-        trat_v = float(treated_financial_sums[nc])
-        diff_v = round(trat_v - orig_v, 2)
+        origin = raw_financial_sums[nc]
+        treated = treated_financial_sums[nc]
+        diff = treated - origin
+        scale = Decimal("0.01" if table_name == "tb_saldo_material_mb" else "0.0001")
         reconciliation.append({
             "coluna": nc,
-            "soma_original": round(orig_v, 2),
-            "soma_tratada": round(trat_v, 2),
-            "diferenca": diff_v,
-            "status": "OK" if abs(diff_v) < 1.0 else "DIVERGENTE"
+            "soma_original": float(origin.quantize(scale, rounding=ROUND_HALF_UP)),
+            "soma_tratada": float(treated.quantize(scale, rounding=ROUND_HALF_UP)),
+            "diferenca": float(diff.quantize(scale, rounding=ROUND_HALF_UP)),
+            "status": "PENDENTE" if validation_errors else ("ARREDONDAMENTO" if diff else "OK")
         })
 
     status_final = "SUCESSO" if len(validation_errors) == 0 else "ERRO"
@@ -866,6 +985,7 @@ def process_table_secao10(
         "metrics": {
             "total_linhas_lidas": total_data_rows_read,
             "linhas_totalizacao_removidas": totalization_rows_removed,
+            "linhas_sem_dados_removidas": empty_provisoes_rows_removed,
             "total_linhas_tratadas": len(treated_rows),
             "pares_ug_desmembrados": ug_splits_count,
             "sentinelas_substituidas": sentinel_replacements_count,
@@ -874,101 +994,10 @@ def process_table_secao10(
         "reconciliation": reconciliation,
         "sample_transformations": sample_transformations,
         "validation_errors": validation_errors[:25],
+        "validation_error_count": len(validation_errors),
         "preview_headers": out_columns,
+        "export_headers": export_columns,
         "preview_rows": treated_rows[:50],
         "treated_rows": treated_rows,
         "csv_content": csv_content,
     }
-
-
-def generate_synthetic_raw_sample(table_name: str) -> Tuple[str, bytes]:
-    buf = io.StringIO()
-    w = csv.writer(buf, delimiter=";", lineterminator="\n")
-
-    if table_name == "tb_provisoes":
-        w.writerow([
-            "ano_emissao", "ug_executora", "ug_beneficiada_acc", "acao_governo",
-            "provisao_rcb", "destaque_rcb", "rpnp_insc",
-            "provisao_liquidada", "destaque_liquidado", "rpnp_liq",
-            "provisao_a_liquidar", "destaque_a_liquidar", "rpnp_a_liq",
-            "ug_responsavel", "pi", "pi_nome"
-        ])
-        w.writerow([
-            "2026", "672001 - UNIDADE EXECUTORA CENTRAL", "-8 - SEM INFORMACAO",
-            "2000 - ADMINISTRACAO DA UNIDADE", "150000.00", "", "25000.00",
-            "100000.00", "", "15000.00", "50000.00", "", "10000.00",
-            "'-8 - SEM INFORMACAO", "B406FC0Z1B4", "FUNCIONAMENTO"
-        ])
-        w.writerow([
-            "2026", "791800 - BASE OPERACIONAL REGIONAL", "691534 - UNIDADE ESPECIALIZADA",
-            "21A0 - APRESTAMENTO E OPERACOES", "890000.50", "0", "0",
-            "450000.25", "0", "0", "440000.25", "0", "0",
-            "691534 - UNIDADE ESPECIALIZADA", "C302090Z1B4", "MANUTENCAO"
-        ])
-        w.writerow([
-            "Total Geral", "", "", "", "1040000.50", "0", "25000.00",
-            "550000.25", "0", "15000.00", "490000.25", "0", "10000.00", "", "", ""
-        ])
-        return "01_Provisoes_Amostra_Bruta.csv", buf.getvalue().encode("utf-8")
-
-    elif table_name == "tb_saldo_material_mb":
-        w.writerow(["Ano Lançamento", "UG Executora", "MATERIAL EM ESTOQUE", "MATERIAL PERMANENTE"])
-        w.writerow(["2026", "710100 - UNIDADE GESTORA 01", "37485.044", "829233.741"])
-        w.writerow(["2026", "720301 - CENTRO DE PESQUISAS", "", "4548855.059"])
-        w.writerow(["Total", "", "37485.044", "5378088.80"])
-        return "02_Saldo_Material_Amostra_Bruta.csv", buf.getvalue().encode("utf-8")
-
-    elif table_name == "tb_custos_atividade":
-        w.writerow([
-            "ano_emissao", "ug_emitente", "ug_responsavel", "ug_beneficiada_acc",
-            "acao_governo", "acao_governo_nome", "macroatividades_mb", "atividade_geral",
-            "centro_custos", "natureza_despesa_detalhada", "natureza_despesa_detalhada_nome", "valor_dh"
-        ])
-        w.writerow([
-            "2026", "791800 - UNIDADE GESTORA REGIONAL 01", "-8 - SEM INFORMACAO",
-            "691534 - CENTRO DE OPERACOES", "21A0", "OPERACOES E LOGISTICA",
-            "B6.00 - MANUTENÇÃO E SUPORTE", "B6.05 – MANUTENÇÃO CORRETIVA",
-            "B60504", "33903917", "MANUT. E CONSERV. DE MAQUINAS E EQUIPAMENTOS", "45980.75"
-        ])
-        w.writerow([
-            "2026", "710100 - UNIDADE DE ATENDIMENTO E GESTAO", "'-8",
-            "710100 - UNIDADE DE ATENDIMENTO E GESTAO", "'-8", "SEM INFORMACAO",
-            "29.00 - DEMAIS ATIVIDADES FINALÍSTICAS", "29.99 – DEPRECIAÇÃO DE BENS MÓVEIS",
-            "299901", "-8", "SEM INFORMACAO", "10009.65"
-        ])
-        w.writerow(["Total", "", "", "", "", "", "", "", "", "", "", "55990.40"])
-        return "03_Custos_Atividade_Amostra_Bruta.csv", buf.getvalue().encode("utf-8")
-
-    elif table_name == "tb_custos_ugr_na_liq":
-        w.writerow(["ano_emissao", "ug_responsavel", "ug_emitente", "ug_beneficiada_acc", "ne", "detacusto_dh_rs"])
-        w.writerow([
-            "2026", "-8.0 - SEM INFORMACAO", "710100 - UNIDADE GESTORA 01",
-            "710100 - UNIDADE GESTORA 01", "710100000012026NE000009", "75000.00"
-        ])
-        w.writerow([
-            "2026", "'-8", "784800 - CENTRO REGIONAL NORTE",
-            "160502 - DEPARTAMENTO DE ENGENHARIA", "784800000012025NE000112", "28442.70"
-        ])
-        w.writerow(["Total Geral", "", "", "", "", "103442.70"])
-        return "04_Custos_UGR_LIQ_Amostra_Bruta.csv", buf.getvalue().encode("utf-8")
-
-    else:
-        w.writerow([
-            "ano_emissao", "mes_referencia", "ug_responsavel", "ug_beneficiada_acc", "ug_emitente",
-            "acao_governo", "acao_governo_nome", "macroatividades_mb", "atividades_geral",
-            "centro_custos", "natureza_despesa_detalhada", "natureza_despesa_detalhada_nome", "detacusto_dh_rs"
-        ])
-        w.writerow([
-            "2026", "JAN/2026", "-8 - SEM INFORMACAO", "765700 - CENTRO ASSISTENCIAL",
-            "765709 - UNIDADE REGIONAL", "2004", "ASSISTENCIA E SERVICOS",
-            "59.00 - ATIVIDADES ADMINISTRATIVAS", "59.01 – ADMINISTRAÇÃO DA UNIDADE",
-            "590103", "33903969", "SEGUROS EM GERAL", "77.62"
-        ])
-        w.writerow([
-            "2026", "FEV/2026", "'-8", "710100 - UNIDADE GESTORA 01",
-            "710100 - UNIDADE GESTORA 01", "2000", "ADMINISTRACAO DA UNIDADE",
-            "59.00 - ATIVIDADES ADMINISTRATIVAS", "59.01 – ADMINISTRAÇÃO DA UNIDADE",
-            "590101", "33903943", "SERVICOS DE ENERGIA ELETRICA", "23650.60"
-        ])
-        w.writerow(["Total", "", "", "", "", "", "", "", "", "", "", "", "23728.22"])
-        return "05_Custos_Mensal_Amostra_Bruta.csv", buf.getvalue().encode("utf-8")

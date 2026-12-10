@@ -1,0 +1,106 @@
+DFM CENTRAL DE DADOS • EDIÇÃO LOCAL
+Windows 10/11 de 64 bits (processador x64)
+
+1. Extraia TODO o ZIP para uma pasta normal.
+2. Dê dois cliques em "Portal DFM.exe". Mantenha o executável e as pastas app e runtime juntos.
+3. O portal abre no seu navegador padrão. Se não abrir, copie o endereço que aparece na janela preta.
+4. Feche a janela preta ou pressione Ctrl+C para encerrar.
+
+Não precisa instalar Python, Node nem PostgreSQL.
+O portal roda no seu computador e não fica disponível para outras pessoas na rede.
+Use apenas arquivos e bancos que você tem autorização para acessar.
+O SQLite e os arquivos tratados ficam em %LOCALAPPDATA%\Portal-DFM-Revisao-Manual.
+Esta é uma versão não assinada, para teste. Não é distribuição oficial de um órgão.
+
+O QUE MUDOU NESTA VERSÃO
+A interface azul foi inspirada na organização por operações do SIAFI Web:
+Menu Geral, busca de operações e formulários com áreas bem separadas.
+A edição tem Início, Importação, Consulta de dados, Arquivos tratados
+e Controle de cargas. Não existe botão de simulação nem dados fictícios.
+No Início, os indicadores são lidos do banco local. Em Arquivos tratados,
+você pode pesquisar e baixar CSVs das importações válidas feitas a partir
+desta edição. Os arquivos não precisam ser gravados numa tabela para ficar
+disponíveis ali. O Controle de cargas mostra a última carga por tabela.
+A gravação só ocorre com confirmação explícita, e bloqueia lote vazio
+ou lote com erro sinalizado. Esta edição tem histórico local separado. Ela não altera a versão anterior
+nem seus arquivos; reimporte as origens para gerar CSVs neste histórico.
+
+REFERÊNCIA VISUAL E FUNCIONAL
+Tesouro Nacional | SIAFI Web:
+https://www.gov.br/tesouronacional/pt-br/contabilidade-e-custos/uniao/setoriais-contabeis/siafi-web
+O DFM Central de Dados tem identidade própria. Não é o SIAFI, não usa o brasão nem compartilha suas credenciais.
+
+IDENTIFICAÇÃO AUTOMÁTICA
+Solte um arquivo CSV ou XLSX. Não há seleção manual de base na importação.
+O notebook Treino_DFM.ipynb de Samuel usa semelhança ponderada entre
+cabeçalhos, com nota mínima e margem entre as duas classes mais prováveis.
+A edição portátil traz o mesmo método e perfis adicionais de cabeçalhos
+brutos. A decisão exige que a estrutura tenha as colunas esperadas;
+quando os sinais são insuficientes ou conflitantes, o arquivo não é
+tratado nem gravado. O nome do arquivo não determina o destino.
+O portal trata as bases 01 a 05 e identifica o relatório SIORG (base 06).
+Não há dependência do Colab durante a execução e nenhuma planilha das
+validações foi incluída neste pacote.
+
+EDIÇÃO SEM CONEXÃO EXTERNA
+O portal trata a planilha, permite baixar o CSV e mantém a consulta e o
+histórico no SQLite local. Não se conecta ao PostgreSQL. Faça a carga
+no banco de destino separadamente, pelo procedimento autorizado.
+
+BASE 06 — SIORG
+O relatório original é preservado integralmente, como no item 10.1.
+O portal reconhece o relatório bruto de 7 colunas e os cabeçalhos dos dois
+destinos, mas não gera CSV de carga a partir do relatório bruto.
+O arquivo não contém centro_custos_nome, obrigatório em tb_siorg_custos_dh.
+O CSV de custos por DH (10 colunas) não serve para tb_siorg_corrigir
+(9 colunas, sem linha_origem e com total). Não troque apenas o nome do arquivo.
+Para liberar esse tratamento, obtenha a origem oficial com os nomes dos
+centros e o leiaute específico de cada destino. Não há carga local ou
+remota da Base 06 por este portal.
+
+EXPORTAÇÃO PARA PGADMIN (BASES 01 A 05)
+Importe novamente a planilha de origem para gerar um arquivo _TRATADO_PG.csv.
+Arquivos antigos do histórico não são convertidos automaticamente.
+Na prévia do portal, abra "Ordem das colunas no CSV para PostgreSQL".
+Em Importar/Exportar no pgAdmin, use a mesma ordem de colunas: CSV,
+Cabeçalho Sim, UTF-8, delimitador ponto e vírgula (;), aspas e escape (").
+Não selecione id, criado_em nem colunas geradas.
+Provisões (01) exporta as 20 colunas do SELECT de carga, sem UG Emitente
+e nome da UG Emitente. Esses campos continuam na prévia e na carga local.
+No relatório com PI no segundo cabeçalho, o código e o nome do Plano
+Interno são preservados em pi e pi_nome. Se o relatório não traz PI,
+essas colunas ficam vazias; o portal não usa a Ação de Governo no lugar.
+Conforme o item 10 do manual, a UG Responsável inválida de Provisões
+recebe código e nome da Executora da mesma linha. A Beneficiada
+informada é preservada. No layout de Provisões sem coluna de Beneficiada,
+o par obrigatório de destino é preenchido pela Executora.
+Cabeçalhos auxiliares e linhas de total identificadas não entram no lote.
+Uma linha de detalhe com exercício ausente ou inválido bloqueia a exportação.
+Saldo de Material (02) exporta as 5 colunas do SELECT de carga:
+ano, ug_beneficiada_acc, ug_beneficiada_nome, saldo_material_estoque,
+saldo_material_permanente. UG Executora e seu nome ficam apenas na prévia e na carga local.
+O par UG Beneficiada no CSV de Saldo vem da Executora; saldos vazios
+ficam NULL tanto no CSV para PostgreSQL quanto na carga local.
+Custos Liquidados por UGR (04) segue o SELECT de carga: UG Responsável
+antes da UG Emitente, NE antes de detacusto_dh_rs.
+Custos por Atividade (03) segue as 15 colunas do SELECT de carga.
+O CSV usa natureza_despesa_nome e não inclui a coluna interna macroatividade.
+Custos Mensais (05) mantém as 20 colunas do SELECT de carga.
+Nas bases 03 e 04, a UG Responsável negativa recebe o par válido da Emitente.
+Na base 05, o par válido da Beneficiada é usado para corrigir a Responsável.
+O exercício de emissão deve estar preenchido na origem; o portal não o
+deduz da referência mensal nem usa um ano padrão nessa base.
+Confira o exercício dos registros antes de importar. A exportação não
+filtra por ano nem modifica o PostgreSQL.
+
+Valores monetários não numéricos bloqueiam a exportação; não são convertidos
+em zero. O sistema mostra a linha e a coluna com problema. No Saldo de
+Material, valores válidos são arredondados a 2 casas; vazios saem como NULL.
+Os CSVs são UTF-8 sem BOM. Preserve a ordem do cabeçalho e não abra e grave
+o arquivo no Excel antes da importação, para não perder zeros à esquerda.
+Confira contagem, totais e sentinelas antes de marcar o painel como atualizado.
+O portal não grava a data de atualização no PostgreSQL.
+
+TESTES LOCAIS
+Para repetir os testes sintéticos sem acesso a dados internos:
+  .\runtime\python.exe .\app\validar_tratamentos.py

@@ -331,8 +331,8 @@ def _build_typed_tuples(table_name: str, rows: List[List[str]]) -> List[tuple]:
             parsed.append((
                 int(r[0]) if str(r[0]).isdigit() else 2026,
                 r[1], r[2], r[3], r[4],
-                to_float_zero(r[5]),
-                to_float_zero(r[6]),
+                to_float_or_none(r[5]),
+                to_float_or_none(r[6]),
             ))
 
     elif table_name == "tb_custos_atividade":

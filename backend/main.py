@@ -6,31 +6,34 @@ Gerencia o fluxo em 3 etapas:
   3. Envio Transacional ao Banco de Dados (PostgreSQL schema dfm + SQLite Local)
 """
 
-import csv
-import io
-import json
+from contextlib import closing
+import logging
+import re
 import os
 from typing import Any, Dict, Optional
+from uuid import uuid4
+from threading import Lock
+from datetime import datetime
 from fastapi import Body, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 
 from backend.database import (
     DEFAULT_CSVS,
     TREATED_EXPORT_DIR,
-    cleanup_temp_tratados,
     get_conn,
     get_pg_config,
     init_db_schema,
     load_table_rows,
-    save_pg_config,
     seed_initial_data_if_needed,
-    test_pg_connection,
 )
+from backend.arquivos import register_export, register_load, list_exports
+from backend.siorg import inspect_siorg, LABELS as SIORG_LABELS
 from backend.engine_secao10 import (
     TABLE_SCHEMAS,
-    generate_synthetic_raw_sample,
+    SpreadsheetRecognitionError,
     process_table_secao10,
 )
 
@@ -49,20 +52,12 @@ app.add_middleware(
 
 # Cache em memória do último lote tratado em prévia (Step 2 -> Step 3)
 STAGED_BATCHES: Dict[str, Dict[str, Any]] = {}
+COMMIT_LOCK = Lock()
 
 
 @app.on_event("startup")
 def on_startup() -> None:
     seed_initial_data_if_needed()
-
-
-def get_cc_lookup(conn) -> dict:
-    cur = conn.cursor()
-    try:
-        cur.execute("SELECT DISTINCT centro_custos, atividade_geral FROM tb_custos_atividade")
-        return {r[0]: r[1] for r in cur.fetchall() if r[0]}
-    except Exception:
-        return {}
 
 
 @app.get("/api/status")
@@ -98,79 +93,74 @@ def get_system_status():
     }
 
 
-@app.get("/api/db-config")
-def read_db_config():
-    cfg = get_pg_config()
-    return {
-        "enabled": cfg.get("enabled", False),
-        "host": cfg.get("host", "localhost"),
-        "port": cfg.get("port", 5432),
-        "database": cfg.get("database", "DFM_70"),
-        "user": cfg.get("user", "postgres"),
-        "schema": cfg.get("schema", "dfm"),
-        "has_password": bool(cfg.get("password")),
-    }
-
-
-@app.post("/api/db-config")
-def update_db_config(payload: Dict[str, Any] = Body(...)):
-    saved = save_pg_config(payload)
-    test_res = test_pg_connection(saved) if saved.get("enabled") else {"connected": False, "message": "Modo SQLite local ativo."}
-    return {
-        "config": {
-            "enabled": saved.get("enabled", False),
-            "host": saved.get("host", "localhost"),
-            "port": saved.get("port", 5432),
-            "database": saved.get("database", "DFM_70"),
-            "user": saved.get("user", "postgres"),
-            "schema": saved.get("schema", "dfm"),
-        },
-        "connection_test": test_res,
-    }
-
-
-@app.post("/api/db-config/test")
-def test_db_config(payload: Optional[Dict[str, Any]] = Body(None)):
-    cfg = get_pg_config()
-    if payload:
-        cfg.update({k: v for k, v in payload.items() if v is not None and v != ""})
-    return test_pg_connection(cfg)
-
-
 @app.post("/api/secao10/process")
 async def upload_and_process_secao10(
     file: UploadFile = File(...),
     target_table: Optional[str] = Form(None),
-    default_ano_emissao: Optional[str] = Form("2026"),
+    default_ano_emissao: Optional[str] = Form(None),
     apply_to_db: bool = Form(False),
 ):
     """
     Etapa 1 -> Etapa 2: Recebe a planilha bruta (.csv, .xlsx), identifica automaticamente
     qual das 5 tabelas (01 a 05) corresponde ao arquivo, higieniza UGs, remove linhas de total
     e calcula a conciliação financeira.
-    Se apply_to_db=True, já grava direto no banco; se False, prepara o lote para confirmação na Etapa 2.
+    Não altera a tabela de destino: a gravação exige confirmação na Etapa 2.
     """
+    if apply_to_db:
+        raise HTTPException(status_code=400, detail="Confira o lote antes de gravar.")
     file_bytes = await file.read()
+    return await run_in_threadpool(
+        prepare_upload, file_bytes, file.filename or "upload.csv", target_table, default_ano_emissao
+    )
+
+
+def prepare_upload(file_bytes, filename, target_table, default_ano_emissao):
+    try:
+        siorg = inspect_siorg(file_bytes, filename)
+    except SpreadsheetRecognitionError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if siorg:
+        if target_table and target_table not in {'AUTO', siorg['table_name']}:
+            raise HTTPException(status_code=422, detail='O arquivo não corresponde à base indicada.')
+        name = os.path.basename(siorg['filename'])
+        extension = os.path.splitext(name)[1].lower()
+        batch = uuid4().hex
+        saved = f"06_{siorg['table_name']}_{batch}_ORIGINAL{extension}"
+        with closing(get_conn()) as archive:
+            dest = os.path.join(TREATED_EXPORT_DIR, saved)
+            try:
+                with open(dest, 'wb') as f:
+                    f.write(file_bytes)
+                register_export(archive, lote=batch, tabela=siorg['table_name'], origem=name,
+                                saida=saved, linhas=siorg['metrics']['total_linhas_lidas'],
+                                tratado_em=datetime.now().isoformat(timespec='seconds'))
+            except Exception:
+                if os.path.isfile(dest):
+                    os.remove(dest)
+                raise
+        return {**siorg, 'filename': name, 'download_filename': saved, 'treated_filename': None}
     conn = get_conn()
     init_db_schema(conn)
-    cc_lookup = get_cc_lookup(conn)
 
     try:
         t_arg = target_table if (target_table and target_table != "AUTO") else None
         result = process_table_secao10(
             file_bytes=file_bytes,
-            filename=file.filename or "upload.csv",
+            filename=filename,
             target_table=t_arg,
             default_ano_emissao=default_ano_emissao,
-            cc_lookup=cc_lookup,
         )
+    except SpreadsheetRecognitionError as exc:
+        conn.close()
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         conn.close()
         raise HTTPException(status_code=400, detail=str(exc))
 
     os.makedirs(TREATED_EXPORT_DIR, exist_ok=True)
-    out_filename = f"{result['file_code']}_{result['table_name']}_TRATADO.csv"
-    out_path = os.path.join(TREATED_EXPORT_DIR, out_filename)
+    batch_id = uuid4().hex
+    valid_export = result["status"] == "SUCESSO" and bool(result["treated_rows"]) and not result["validation_errors"]
+    out_filename = f"{result['file_code']}_{result['table_name']}_{batch_id}_TRATADO_PG.csv" if valid_export else None
     db_update_info = {
         "linhas_anteriores_removidas": 0,
         "linhas_inseridas": 0,
@@ -180,30 +170,17 @@ async def upload_and_process_secao10(
     }
     applied = False
 
-    # Armazena no cache de staging para permitir confirmação instantânea na Etapa 2
-    STAGED_BATCHES[result["table_name"]] = {
-        "result": result,
-        "out_filename": out_filename,
-    }
-
     try:
-        with open(out_path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(result["csv_content"])
-
-        if apply_to_db and result["status"] == "SUCESSO":
-            soma_orig = sum(r["soma_original"] for r in result["reconciliation"])
-            soma_trat = sum(r["soma_tratada"] for r in result["reconciliation"])
-            db_update_info = load_table_rows(
-                conn=conn,
-                table_name=result["table_name"],
-                rows=result["treated_rows"],
-                filename=file.filename or out_filename,
-                metrics=result["metrics"],
-                soma_orig=soma_orig,
-                soma_trat=soma_trat,
-            )
-            applied = True
-            cleanup_temp_tratados()
+        if valid_export:
+            with open(os.path.join(TREATED_EXPORT_DIR, out_filename), "w", encoding="utf-8", newline="") as f:
+                f.write(result["csv_content"])
+            register_export(conn, lote=batch_id, tabela=result["table_name"],
+                            origem=os.path.basename(result["filename"]), saida=out_filename,
+                            linhas=len(result["treated_rows"]), tratado_em=datetime.now().isoformat(timespec="seconds"))
+        with COMMIT_LOCK:
+            STAGED_BATCHES[result["table_name"]] = {
+                "result": result, "out_filename": out_filename, "batch_id": batch_id,
+            }
     finally:
         conn.close()
 
@@ -218,6 +195,7 @@ async def upload_and_process_secao10(
         "filename": result["filename"],
         "download_filename": out_filename,
         "applied_to_db": applied,
+        "batch_id": batch_id,
         "db_update": db_update_info,
         "status": result["status"],
         "timestamp": result["timestamp"],
@@ -225,13 +203,19 @@ async def upload_and_process_secao10(
         "reconciliation": result["reconciliation"],
         "sample_transformations": result["sample_transformations"],
         "validation_errors": result["validation_errors"],
+        "validation_error_count": result["validation_error_count"],
         "preview_headers": result["preview_headers"],
+        "export_headers": result["export_headers"],
         "preview_rows": result["preview_rows"],
     }
 
 
 @app.post("/api/secao10/commit/{table_name}")
-def commit_staged_batch(table_name: str):
+def commit_staged_batch(table_name: str, payload: Dict[str, Any] = Body(...)):
+    with COMMIT_LOCK:
+        return _commit_staged_batch(table_name, payload)
+
+def _commit_staged_batch(table_name, payload):
     """
     Etapa 2 -> Etapa 3: Confirma e envia os dados tratados em staging para o banco
     (SQLite local + PostgreSQL schema dfm se ativo) e gera o protocolo de carga.
@@ -240,10 +224,12 @@ def commit_staged_batch(table_name: str):
         raise HTTPException(status_code=400, detail=f"Tabela inválida: {table_name}")
 
     staged = STAGED_BATCHES.get(table_name)
-    if not staged:
-        raise HTTPException(status_code=404, detail="Nenhum lote em prévia encontrado para esta tabela. Importe a planilha primeiro.")
+    if not staged or staged["batch_id"] != payload.get("batch_id"):
+        raise HTTPException(status_code=409, detail="Esta prévia não está mais ativa. Importe o arquivo novamente.")
 
     result = staged["result"]
+    if result["status"] != "SUCESSO" or result["validation_errors"] or not result["treated_rows"]:
+        raise HTTPException(status_code=422, detail="Lote vazio ou com erros: a gravação foi bloqueada.")
     out_filename = staged["out_filename"]
     soma_orig = sum(r["soma_original"] for r in result["reconciliation"])
     soma_trat = sum(r["soma_tratada"] for r in result["reconciliation"])
@@ -259,10 +245,18 @@ def commit_staged_batch(table_name: str):
             soma_orig=soma_orig,
             soma_trat=soma_trat,
         )
+        try:
+            register_load(conn, lote=staged["batch_id"], protocolo=db_update_info.get("protocolo"),
+                          carregado_em=datetime.now().isoformat(timespec="seconds"))
+        except Exception:
+            # The source-table transaction is already committed. Don't invite
+            # a duplicate reload because a local archive label failed.
+            conn.rollback()
+            logging.getLogger(__name__).exception("Falha ao atualizar o catálogo local")
     finally:
         conn.close()
-        cleanup_temp_tratados()
 
+    STAGED_BATCHES.pop(table_name, None)
     return {
         "table_name": table_name,
         "file_code": result["file_code"],
@@ -278,90 +272,29 @@ def commit_staged_batch(table_name: str):
     }
 
 
-@app.post("/api/secao10/simulate/{table_name}")
-def simulate_secao10_on_synthetic_raw(table_name: str):
-    """
-    Gera uma planilha bruta de demonstração para qualquer uma das 5 tabelas (01 a 05)
-    e executa o tratamento automático para pré-visualização na Etapa 2.
-    """
-    if table_name not in TABLE_SCHEMAS:
-        raise HTTPException(status_code=400, detail=f"Tabela inválida: {table_name}")
-
-    raw_filename, raw_bytes = generate_synthetic_raw_sample(table_name)
-    conn = get_conn()
-    init_db_schema(conn)
-    cc_lookup = get_cc_lookup(conn)
-    conn.close()
-
-    result = process_table_secao10(
-        file_bytes=raw_bytes,
-        filename=raw_filename,
-        target_table=table_name,
-        default_ano_emissao="2026",
-        cc_lookup=cc_lookup,
-    )
-    out_filename = f"{result['file_code']}_{result['table_name']}_TRATADO.csv"
-    STAGED_BATCHES[result["table_name"]] = {
-        "result": result,
-        "out_filename": out_filename,
-    }
-
-    return {
-        "table_name": result["table_name"],
-        "file_code": result["file_code"],
-        "short_name": result["short_name"],
-        "table_label": result["table_label"],
-        "rule_title": result["rule_title"],
-        "rule_summary": result["rule_summary"],
-        "structural_analysis": result["structural_analysis"],
-        "filename": raw_filename,
-        "download_filename": out_filename,
-        "applied_to_db": False,
-        "status": result["status"],
-        "timestamp": result["timestamp"],
-        "metrics": result["metrics"],
-        "reconciliation": result["reconciliation"],
-        "sample_transformations": result["sample_transformations"],
-        "validation_errors": result["validation_errors"],
-        "preview_headers": result["preview_headers"],
-        "preview_rows": result["preview_rows"],
-    }
+@app.get("/api/secao10/exports")
+def get_treated_exports(
+    tabela: Optional[str] = Query(None),
+    busca: str = Query("", max_length=200),
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+):
+    if tabela and tabela not in TABLE_SCHEMAS and tabela not in SIORG_LABELS and tabela != 'siorg':
+        raise HTTPException(status_code=400, detail="Base não reconhecida.")
+    return list_exports(tabela=tabela, busca=busca.strip(), limit=limit, offset=offset)
 
 
 @app.get("/api/secao10/download/{filename}")
 def download_treated_file(filename: str):
     safe_name = os.path.basename(filename)
     fpath = os.path.join(TREATED_EXPORT_DIR, safe_name)
-    if os.path.exists(fpath):
-        return FileResponse(fpath, media_type="text/csv", filename=safe_name)
+    preserved_xlsx = re.fullmatch(r"06_[a-z_]+_[0-9a-f]{32}_ORIGINAL\.xlsx", safe_name)
+    if safe_name == filename and os.path.isfile(fpath) and (safe_name.lower().endswith(".csv") or preserved_xlsx):
+        return FileResponse(fpath, media_type=(
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" if preserved_xlsx else "text/csv"
+        ), filename=safe_name)
 
-    matched_table = None
-    for tname in TABLE_SCHEMAS:
-        if tname in safe_name:
-            matched_table = tname
-            break
-
-    if not matched_table:
-        raise HTTPException(status_code=404, detail="Arquivo ou tabela correspondente não encontrada.")
-
-    cols = TABLE_SCHEMAS[matched_table]["columns"]
-    conn = get_conn()
-    cur = conn.cursor()
-    cur.execute(f"SELECT {', '.join(cols)} FROM {matched_table}")
-    db_rows = cur.fetchall()
-    conn.close()
-
-    buf = io.StringIO()
-    writer = csv.writer(buf, delimiter=";", lineterminator="\n")
-    writer.writerow(cols)
-    for r in db_rows:
-        writer.writerow(["" if val is None else val for val in r])
-
-    return Response(
-        content=buf.getvalue().encode("utf-8-sig"),
-        media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
-    )
+    raise HTTPException(status_code=404, detail="Exportação indisponível. Importe a planilha novamente.")
 
 
 @app.get("/api/explorer/{table_name}")
